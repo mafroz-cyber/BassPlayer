@@ -21,6 +21,9 @@ data class Hit(val timeMs: Long, val strength: Float, val kind: Kind)
 class BassDetector : TeeAudioProcessor.AudioBufferSink {
     val hits = ConcurrentLinkedQueue<Hit>()
     @Volatile var mode = Mode.MOVIE
+    @Volatile var sensitivity = 50
+    @Volatile var level = 0f
+    private var peak = 0f
 
     private var rate = 48000
     private var channels = 2
@@ -40,7 +43,7 @@ class BassDetector : TeeAudioProcessor.AudioBufferSink {
         pcm16 = encoding == C.ENCODING_PCM_16BIT
         aBass = coef(150); aLow = coef(300); aHigh = coef(2500)
         b1 = 0f; b2 = 0f; v1 = 0f; v2 = 0f; bassSum = 0f; voiceSum = 0f
-        count = 0; frames = 0; average = 0f; lastMs = -1000
+        count = 0; frames = 0; average = 0f; lastMs = -1000; peak = 0f; level = 0f
         hits.clear()
     }
 
@@ -65,14 +68,17 @@ class BassDetector : TeeAudioProcessor.AudioBufferSink {
         val voice = sqrt(voiceSum / count)
         val time = (frames - count) * 1000 / rate
         val m = mode
-        // Skip windows where speech is much stronger than bass
-        if (bass > m.floor && bass > voice * m.voice) {
+        level = bass
+        // Hit only on strong bass: above a fixed floor AND near the recent peak
+        peak = maxOf(bass, peak * 0.995f)
+        val floor = m.floor * (3f - sensitivity * 0.025f)
+        if (bass > floor && bass > peak * 0.55f && bass > voice * m.voice) {
             val strength = (bass * 3f).coerceAtMost(1f)
-            if (bass > average * m.rise && time - lastMs >= 100) {
-                hits.add(Hit(time, strength, if (bass > 0.2f) Kind.BOOM else Kind.THUD))
+            if (bass > average * m.rise && time - lastMs >= 120) {
+                hits.add(Hit(time, strength, if (bass > 0.22f) Kind.BOOM else Kind.THUD))
                 lastMs = time
-            } else if (bass > m.floor * 2 && time - lastMs >= 160) {
-                hits.add(Hit(time, strength * 0.4f, Kind.RUMBLE))
+            } else if (bass > floor * 1.6f && time - lastMs >= 200) {
+                hits.add(Hit(time, strength * 0.5f, Kind.RUMBLE))
                 lastMs = time
             }
         }

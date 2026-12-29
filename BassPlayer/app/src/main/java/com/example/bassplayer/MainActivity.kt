@@ -1,6 +1,13 @@
 package com.example.bassplayer
 
 import android.app.AlertDialog
+import android.app.PictureInPictureParams
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.drawable.GradientDrawable
+import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
+import androidx.media3.ui.AspectRatioFrameLayout
 import android.content.Context
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -35,6 +42,10 @@ class MainActivity : ComponentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
     private var baseMs = 0L
+    private lateinit var bar: LinearLayout
+    private lateinit var unlock: Button
+    private lateinit var meter: View
+    private var locked = false
     private var current: String? = null
 
     private var enabled = true
@@ -44,12 +55,24 @@ class MainActivity : ComponentActivity() {
     private var look = 0
     private val looks = arrayOf("Original", "Vivid", "Cinema", "Warm", "Night")
 
-    private val pick = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri ?: return@registerForActivityResult
+    private fun open(uri: android.net.Uri) {
         savePosition()
         current = uri.toString()
         baseMs = prefs.getLong("pos_$current", 0)
         player.setMediaItem(MediaItem.fromUri(uri), baseMs)
+        player.prepare()
+        player.play()
+    }
+
+    private val subtitle = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val item = player.currentMediaItem ?: return@registerForActivityResult
+        uri ?: return@registerForActivityResult
+        val type = if (uri.toString().endsWith(".vtt", true)) MimeTypes.TEXT_VTT
+                   else MimeTypes.APPLICATION_SUBRIP
+        val sub = MediaItem.SubtitleConfiguration.Builder(uri)
+            .setMimeType(type).setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()
+        baseMs = player.currentPosition
+        player.setMediaItem(item.buildUpon().setSubtitleConfigurations(listOf(sub)).build(), baseMs)
         player.prepare()
         player.play()
     }
@@ -66,6 +89,7 @@ class MainActivity : ComponentActivity() {
                     if (enabled && now - due < 80) buzz(hit)
                 }
             }
+            meter.scaleX = if (player.isPlaying) (detector.level * 3f).coerceAtMost(1f) else 0f
             handler.postDelayed(this, 10)
         }
     }
@@ -120,6 +144,7 @@ class MainActivity : ComponentActivity() {
         delay = prefs.getInt("delay", 0)
         look = prefs.getInt("look", 0)
         detector.mode = Mode.values()[prefs.getInt("mode", 0)]
+        detector.sensitivity = prefs.getInt("sens", 50)
 
         val factory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
@@ -138,17 +163,32 @@ class MainActivity : ComponentActivity() {
         view = layoutInflater.inflate(R.layout.player, null) as PlayerView
         view.player = player
         view.setShowSubtitleButton(true)
-        val bar = LinearLayout(this)
-        bar.addView(button("Open") { pick.launch(arrayOf("video/*")) })
+        bar = LinearLayout(this)
+        bar.addView(button("Library") { finish() })
+        bar.addView(button("Subtitle") { subtitle.launch(arrayOf("*/*")) })
+        bar.addView(button("Fit") {
+            view.resizeMode = if (view.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT)
+                AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        })
+        bar.addView(button("Lock") { lock(true) })
+        bar.addView(button("PiP") {
+            enterPictureInPictureMode(PictureInPictureParams.Builder().build())
+        })
         bar.addView(button("Settings") { settings() })
+        unlock = button("Unlock") { lock(false) }
+        unlock.visibility = View.GONE
+        meter = View(this).apply { setBackgroundColor(0xFFFF5A36.toInt()); scaleX = 0f }
         view.setControllerVisibilityListener(
-            PlayerView.ControllerVisibilityListener { bar.visibility = it })
+            PlayerView.ControllerVisibilityListener { if (!locked) bar.visibility = it })
         gestures()
         val root = FrameLayout(this)
         root.addView(view)
-        root.addView(bar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END))
+        root.addView(bar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        root.addView(unlock, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.START))
+        root.addView(meter, FrameLayout.LayoutParams(-1, 8, Gravity.BOTTOM))
         setContentView(root)
         applyLook()
+        intent.data?.let { open(it) }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, root).apply {
             systemBarsBehavior =
@@ -157,8 +197,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun lock(on: Boolean) {
+        locked = on
+        view.useController = !on
+        bar.visibility = if (on) View.GONE else View.VISIBLE
+        unlock.visibility = if (on) View.VISIBLE else View.GONE
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intent.data?.let { open(it) }
+    }
+
+    override fun onPictureInPictureModeChanged(inPip: Boolean, config: Configuration) {
+        super.onPictureInPictureModeChanged(inPip, config)
+        view.useController = !inPip
+        bar.visibility = if (inPip) View.GONE else View.VISIBLE
+        meter.visibility = bar.visibility
+    }
+
     private fun button(label: String, action: () -> Unit) = Button(this).apply {
         text = label
+        isAllCaps = false
+        setTextColor(-1)
+        background = GradientDrawable().apply { setColor(0x99000000.toInt()); cornerRadius = 48f }
         setOnClickListener { action() }
     }
 
@@ -196,7 +258,7 @@ class MainActivity : ComponentActivity() {
                 return true
             }
         })
-        view.setOnTouchListener { _, e -> detect.onTouchEvent(e) }
+        view.setOnTouchListener { _, e -> if (locked) true else detect.onTouchEvent(e) }
     }
 
     private fun settings() {
@@ -231,6 +293,9 @@ class MainActivity : ComponentActivity() {
         toggle("Bass haptics", enabled) { enabled = it }
         toggle("3D haptics", threeD) { threeD = it }
         slider("Intensity %", 0, 100, intensity) { intensity = it }
+        slider("Bass sensitivity (low = only heavy bass)", 0, 100, detector.sensitivity) {
+            detector.sensitivity = it
+        }
         slider("Haptic delay ms", -100, 400, delay) { delay = it }
         box.addView(button("Mode: ${detector.mode.name}") {}.apply {
             setOnClickListener {
@@ -255,7 +320,7 @@ class MainActivity : ComponentActivity() {
 
     private fun save() {
         prefs.edit().putBoolean("on", enabled).putBoolean("3d", threeD)
-            .putInt("intensity", intensity).putInt("delay", delay)
+            .putInt("sens", detector.sensitivity).putInt("intensity", intensity).putInt("delay", delay)
             .putInt("look", look).putInt("mode", detector.mode.ordinal).apply()
     }
 
